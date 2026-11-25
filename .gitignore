@@ -1,0 +1,4 @@
+.env
+providers
+__pycache__
+schemas/__pycache__
