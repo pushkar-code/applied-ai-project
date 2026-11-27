@@ -5,3 +5,5 @@ fastapi
 uvicorn[standard]
 python-multipart
 PyMuPDF
+httpx
+chromadb

@@ -1,4 +1,7 @@
 .env
+.embedding_checkpoints/
+data/chroma_db/
 providers
 __pycache__
 schemas/__pycache__
+.vscode

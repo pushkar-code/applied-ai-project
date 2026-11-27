@@ -1,6 +1,7 @@
 """In-memory PDF validation and text extraction."""
 
 from dataclasses import dataclass
+import hashlib
 
 import pymupdf
 from fastapi import UploadFile
@@ -43,6 +44,7 @@ class ExtractedDocument:
     total_pages: int
     total_characters: int
     pages: list[ExtractedPage]
+    document_id: str = ""
 
 
 async def extract_uploaded_pdf(upload: UploadFile) -> ExtractedDocument:
@@ -100,4 +102,5 @@ def _extract_pdf_bytes(pdf_bytes: bytes, filename: str) -> ExtractedDocument:
         total_pages=len(pages),
         total_characters=sum(len(page.text) for page in pages),
         pages=pages,
+        document_id=hashlib.sha256(pdf_bytes).hexdigest(),
     )
