@@ -1,6 +1,7 @@
 """HTTP API for the Applied AI Research Assistant."""
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, StringConstraints
 from typing import Annotated
 from starlette.concurrency import run_in_threadpool
@@ -37,6 +38,13 @@ class AskRequest(BaseModel):
 
 
 app = FastAPI(title="Applied AI Research Assistant")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type"],
+    allow_credentials=False,
+)
 
 
 @app.get("/health")
