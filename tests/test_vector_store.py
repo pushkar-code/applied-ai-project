@@ -100,6 +100,24 @@ class VectorStoreTests(unittest.TestCase):
         results = self.store.search(first.embedding, document_id="two")
         self.assertEqual([result.document_id for result in results], ["two"])
 
+    def test_multiple_document_ids_filter_uses_selected_documents(self):
+        first = make_embedded(0, document_id="doc-a")
+        second = make_embedded(0, document_id="doc-b")
+        third = make_embedded(0, document_id="doc-c")
+        self.store.add_documents([first], "doc-a")
+        self.store.add_documents([second], "doc-b")
+        self.store.add_documents([third], "doc-c")
+
+        results = self.store.search(
+            first.embedding,
+            top_k=3,
+            candidate_k=3,
+            document_ids=["doc-a", "doc-c"],
+            rerank=False,
+        )
+
+        self.assertEqual({result.document_id for result in results}, {"doc-a", "doc-c"})
+
     def test_exact_duplicate_chunk_id_is_skipped(self):
         chunk = make_embedded(0)
         self.assertEqual(self.store.add_documents([chunk], "paper-a"), 1)

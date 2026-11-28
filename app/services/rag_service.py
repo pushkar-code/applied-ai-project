@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from typing import Callable
 
 from app.services.embedding_service import JinaEmbeddingService
@@ -29,12 +30,19 @@ _PAGE_CITATION = re.compile(
     r"\bPage\s+(\d+)\b",
     re.IGNORECASE,
 )
+_MULTI_DOCUMENT_CITATION_CANDIDATE = re.compile(r"\[[^\]\n]*\]|【[^】\n]*】")
+_MULTI_DOCUMENT_CITATION = re.compile(
+    r"(?P<open>\[|【)\s*(?:ID\s+)?(?P<document_id>[0-9a-f]{8,64}),"
+    r"\s*Page\s*(?P<page>\d+)\s*(?P<close>\]|】)",
+    re.IGNORECASE,
+)
 
 
 def answer_document_question(
     question: str,
     document_id: str | None = None,
     *,
+    document_ids: list[str] | None = None,
     embedding_service: JinaEmbeddingService | None = None,
     vector_store: VectorStore | None = None,
     response_generator: Callable[[str], dict[str, str]] | None = None,
@@ -45,14 +53,44 @@ def answer_document_question(
     generate = response_generator or generate_response
     try:
         store = vector_store or VectorStore()
-        query_embedding = embedder.embed_query(question)
-        results = store.search(
-            query_embedding,
-            top_k=RAG_RESULT_COUNT,
-            candidate_k=RAG_CANDIDATE_COUNT,
-            document_id=document_id,
-            query_text=question,
-            rerank=True,
+        stage_started = time.monotonic()
+        logger.info("RAG stage=query_embedding outcome=start")
+        try:
+            query_embedding = embedder.embed_query(question)
+        except Exception as error:
+            logger.warning(
+                "RAG stage=query_embedding elapsed_seconds=%.3f outcome=error error_class=%s",
+                time.monotonic() - stage_started,
+                type(error).__name__,
+            )
+            raise
+        logger.info(
+            "RAG stage=query_embedding elapsed_seconds=%.3f outcome=success",
+            time.monotonic() - stage_started,
+        )
+
+        stage_started = time.monotonic()
+        logger.info("RAG stage=vector_search outcome=start")
+        try:
+            results = store.search(
+                query_embedding,
+                top_k=RAG_RESULT_COUNT,
+                candidate_k=RAG_CANDIDATE_COUNT,
+                document_id=document_id,
+                document_ids=document_ids,
+                query_text=question,
+                rerank=True,
+            )
+        except Exception as error:
+            logger.warning(
+                "RAG stage=vector_search elapsed_seconds=%.3f outcome=error error_class=%s",
+                time.monotonic() - stage_started,
+                type(error).__name__,
+            )
+            raise
+        logger.info(
+            "RAG stage=vector_search elapsed_seconds=%.3f outcome=success",
+            time.monotonic() - stage_started,
         )
         candidate_count = results[0].candidate_count if results else 0
         if not results:
@@ -67,10 +105,74 @@ def answer_document_question(
                 },
             }
 
-        prompt = _build_grounded_prompt(question, results)
-        generated = generate(prompt)
-        source_pages = {result.page_number for result in results}
-        answer = _validate_page_citations(generated["answer"], source_pages)
+        multi_document = document_ids is not None and len(set(document_ids)) > 1
+        short_document_ids = _short_document_identifiers(
+            [*(document_ids or []), *(result.document_id for result in results)]
+        )
+        prompt = _build_grounded_prompt(
+            question,
+            results,
+            multi_document=multi_document,
+            short_document_ids=short_document_ids,
+        )
+        stage_started = time.monotonic()
+        logger.info("RAG stage=llm_generation outcome=start")
+        try:
+            generated = generate(prompt)
+        except Exception as error:
+            logger.warning(
+                "RAG stage=llm_generation elapsed_seconds=%.3f outcome=error error_class=%s",
+                time.monotonic() - stage_started,
+                type(error).__name__,
+            )
+            raise
+        logger.info(
+            "RAG stage=llm_generation elapsed_seconds=%.3f outcome=success",
+            time.monotonic() - stage_started,
+        )
+        if multi_document:
+            # TEMPORARY: log bounded answer fragments only, never the full answer.
+            answer_text = generated["answer"]
+            square_matches = list(re.finditer(r"\[[^\]\n]*\]", answer_text))
+            parenthesized_matches = list(re.finditer(r"\([^()\n]*\)", answer_text))
+            square_fragments = [
+                _diagnostic_fragment(match.group(0), answer_text)
+                for match in square_matches
+            ]
+            parenthesized_page_fragments = [
+                _diagnostic_fragment(match.group(0), answer_text)
+                for match in parenthesized_matches
+                if re.search(r"\b(?:page|p\.?)\s*\d+\b", match.group(0), re.IGNORECASE)
+            ]
+            relevant_lines = [
+                _diagnostic_answer_line(line, answer_text)
+                for line in answer_text.splitlines()
+                if re.search(r"\b(?:page|pages|source|sources|reference|references)\b", line, re.IGNORECASE)
+                and line.strip()
+            ]
+            bare_page_references = []
+            citation_container_spans = [
+                match.span() for match in square_matches + parenthesized_matches
+            ]
+            for match in re.finditer(r"\b(?:page|p\.?)\s*\d+\b", answer_text, re.IGNORECASE):
+                if any(start <= match.start() < end for start, end in citation_container_spans):
+                    continue
+                bare_page_references.append(_diagnostic_fragment(match.group(0), answer_text))
+            logger.warning(
+                "TEMP multi-document citation inspection: expected_format=%s "
+                "square_bracketed=%s parenthesized_page=%s relevant_lines=%s bare_page_refs=%s",
+                "[ID abcdef12, Page 17] (or 【ID abcdef12, Page 17】)",
+                square_fragments,
+                parenthesized_page_fragments,
+                relevant_lines,
+                bare_page_references,
+            )
+            answer = _validate_document_citations(
+                answer_text, results, short_document_ids
+            )
+        else:
+            source_pages = {result.page_number for result in results}
+            answer = _validate_page_citations(generated["answer"], source_pages)
         return {
             "answer": answer,
             "provider": generated.get("provider"),
@@ -86,15 +188,44 @@ def answer_document_question(
             embedder.close()
 
 
-def _build_grounded_prompt(question: str, results: list[RetrievalResult]) -> str:
+def _build_grounded_prompt(
+    question: str,
+    results: list[RetrievalResult],
+    *,
+    multi_document: bool = False,
+    short_document_ids: dict[str, str] | None = None,
+) -> str:
     context_parts = []
     for result in results:
         section = result.section_name or "Unclassified"
-        context_parts.append(
-            f"[SOURCE chunk={result.chunk_index} page={result.page_number} "
-            f"section={section!r}]\n{result.text}"
-        )
+        if multi_document:
+            short_id = (short_document_ids or {}).get(
+                result.document_id, result.document_id[:8]
+            )
+            source_label = (
+                f"[SOURCE filename={result.filename!r} document_id={short_id} "
+                f"chunk={result.chunk_index} page={result.page_number} section={section!r}]"
+            )
+        else:
+            source_label = (
+                f"[SOURCE chunk={result.chunk_index} page={result.page_number} "
+                f"section={section!r}]"
+            )
+        context_parts.append(f"{source_label}\n{result.text}")
     context = "\n\n".join(context_parts)
+    citation_instruction = (
+        "- Cite every factual claim about the paper immediately. For each citation, use the exact "
+        "format [ID abcdef12, Page 17], replacing abcdef12 with the short document ID shown in "
+        "the supporting SOURCE label and 17 with its page number. Matching Unicode brackets are "
+        "also accepted: 【ID abcdef12, Page 17】. Do not include the filename in the citation. "
+        "Cite only retrieved document-ID/page combinations that directly support the claim. "
+        "In tables, cite every factual row or claim."
+        if multi_document
+        else "- Cite every factual claim about the paper immediately, using exactly this format: "
+        "[Page 17]. Cite only page numbers shown in the retrieved excerpts, and only when the "
+        "cited excerpt directly supports the claim; topic similarity alone is insufficient. "
+        "In tables, include a citation with each factual row or claim."
+    )
     return f"""Answer the question using only the supplied research-paper excerpts. Return clean Markdown.
 
 Rules:
@@ -103,7 +234,7 @@ Rules:
 - Use bullets for explanations and Markdown tables for comparisons or numerical results only when the excerpts make the table headers and value-to-column mapping clear. Preserve the meaning of the original columns; do not infer training/testing counts, invent table structures, or fabricate missing values. If mappings are unclear, explain the ambiguity instead of constructing a table.
 - End with a concise summary. Avoid repetition and unnecessary detail; do not force a table when there is nothing to compare.
 - Use only the retrieved excerpts. Do not rely on outside knowledge or invent facts, statistics, findings, citations, page numbers, metrics, or conclusions. If the excerpts do not provide enough evidence, state that explicitly and leave the gap unresolved.
-- Cite every factual claim about the paper immediately, using exactly this format: [Page 17]. Cite only page numbers shown in the retrieved excerpts, and only when the cited excerpt directly supports the claim; topic similarity alone is insufficient. In tables, include a citation with each factual row or claim.
+{citation_instruction}
 - Preserve every reported numerical value exactly, including its precision, approximation marker, unit, range, and metric label. Do not round, calculate, convert, or combine reported values.
 - If sections or tables report different values, report them separately and identify the corresponding experiment, section/table, and page for each. Do not reconcile, average, or choose between them unless the paper explicitly does so.
 - Keep results from different tables, sections, experiments, and studies separate. Do not combine distinct accuracy values into one summary figure.
@@ -125,6 +256,42 @@ Question:
 Retrieved excerpts:
 {context}
 """
+
+
+def _short_document_identifiers(document_ids: list[str]) -> dict[str, str]:
+    """Create short ID prefixes that remain distinct within this answer."""
+    unique_ids = sorted(set(document_ids))
+    prefix_length = 8
+    while prefix_length < 64 and len({item[:prefix_length] for item in unique_ids}) < len(unique_ids):
+        prefix_length += 1
+    return {document_id: document_id[:prefix_length] for document_id in unique_ids}
+
+
+def _truncate_diagnostic_fragment(fragment: str) -> str:
+    """Keep temporary answer diagnostics bounded to 200 characters per fragment."""
+    if len(fragment) <= 200:
+        return fragment
+    return fragment[:197] + "..."
+
+
+def _diagnostic_fragment(fragment: str, answer: str) -> str:
+    """Avoid emitting a citation fragment verbatim when it is the whole answer."""
+    if fragment.strip() == answer.strip():
+        return "[complete answer fragment omitted]"
+    return _truncate_diagnostic_fragment(fragment)
+
+
+def _diagnostic_answer_line(line: str, answer: str) -> str:
+    """Bound a relevant line and avoid logging it when it is the whole answer."""
+    line = line.strip()
+    if line == answer.strip():
+        keywords = re.findall(
+            r"\b(?:page|pages|source|sources|reference|references)\b",
+            line,
+            re.IGNORECASE,
+        )
+        return f"[complete answer line omitted; matched_terms={keywords}]"
+    return _truncate_diagnostic_fragment(line)
 
 
 def _validate_page_citations(answer: str, source_pages: set[int]) -> str:
@@ -152,6 +319,73 @@ def _validate_page_citations(answer: str, source_pages: set[int]) -> str:
     )
 
 
+def _validate_document_citations(
+    answer: str,
+    results: list[RetrievalResult],
+    short_document_ids: dict[str, str],
+) -> str:
+    """Fail closed unless multi-document citations match source identity and page."""
+    citation_matches = [
+        match
+        for match in _MULTI_DOCUMENT_CITATION_CANDIDATE.finditer(answer)
+        if re.search(r"\bPage\s*\d+\b", match.group(0), re.IGNORECASE)
+    ]
+    citation_tokens = [match.group(0) for match in citation_matches]
+    page_references = list(_PAGE_CITATION.finditer(answer))
+    available_sources = {
+        (
+            short_document_ids[result.document_id].casefold(),
+            result.page_number,
+        )
+        for result in results
+    }
+    cited_sources: list[tuple[str, str, int]] = []
+    invalid_citation = False
+    qualified_spans: list[tuple[int, int]] = []
+    for citation_match, token in zip(citation_matches, citation_tokens):
+        match = _MULTI_DOCUMENT_CITATION.fullmatch(token)
+        if match is None or (match.group("open"), match.group("close")) not in {
+            ("[", "]"),
+            ("【", "】"),
+        }:
+            invalid_citation = True
+            continue
+        qualified_spans.append(citation_match.span())
+        cited_sources.append(
+            (
+                match.group("document_id").casefold(),
+                int(match.group("page")),
+            )
+        )
+    if any(
+        not any(start <= reference.start() and reference.end() <= end for start, end in qualified_spans)
+        for reference in page_references
+    ):
+        invalid_citation = True
+
+    if not citation_tokens:
+        failure_reason = "No document-qualified citations found."
+    elif invalid_citation or any(source not in available_sources for source in cited_sources):
+        failure_reason = "One or more citations do not match a retrieved document ID and page."
+    else:
+        failure_reason = None
+
+    if failure_reason:
+        # TEMPORARY: diagnose multi-document citation mismatches without logging
+        # the generated answer or any provider configuration.
+        logger.warning(
+            "TEMP multi-document citation validation failed: "
+            "citation_regex_matched=%s parsed_citations=%s "
+            "available_sources=%s reason=%s",
+            bool(cited_sources),
+            cited_sources,
+            sorted(available_sources),
+            failure_reason,
+        )
+        return UNVERIFIED_ANSWER
+    return answer
+
+
 def _source_payload(result: RetrievalResult, question: str) -> dict:
     excerpt = result.text.strip()
     if len(excerpt) > 800:
@@ -173,6 +407,8 @@ def _source_payload(result: RetrievalResult, question: str) -> dict:
         if end < len(result.text.strip()):
             excerpt = excerpt.rstrip() + " …"
     return {
+        "filename": result.filename,
+        "document_id": result.document_id,
         "page_number": result.page_number,
         "chunk_id": f"{result.document_id}:{result.chunk_index}",
         "chunk_index": result.chunk_index,

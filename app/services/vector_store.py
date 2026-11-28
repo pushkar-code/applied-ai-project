@@ -272,6 +272,7 @@ class VectorStore:
         top_k: int = 5,
         document_id: str | None = None,
         *,
+        document_ids: Sequence[str] | None = None,
         candidate_k: int = 15,
         section_name: str | None = None,
         exclude_reference_sections: bool = True,
@@ -286,8 +287,16 @@ class VectorStore:
             raise VectorStoreInputError("top_k must be a positive integer.")
         if isinstance(candidate_k, bool) or not isinstance(candidate_k, int) or candidate_k <= 0:
             raise VectorStoreInputError("candidate_k must be a positive integer.")
+        if document_id is not None and document_ids is not None:
+            raise VectorStoreInputError("Provide document_id or document_ids, not both.")
         if document_id is not None:
             document_id = _validate_document_id(document_id)
+        if document_ids is not None:
+            if isinstance(document_ids, (str, bytes)) or not isinstance(document_ids, Sequence):
+                raise VectorStoreInputError("document_ids must be a non-empty sequence of IDs.")
+            if not document_ids:
+                raise VectorStoreInputError("document_ids must not be empty.")
+            document_ids = tuple(dict.fromkeys(_validate_document_id(item) for item in document_ids))
         if section_name is not None and (not isinstance(section_name, str) or not section_name.strip()):
             raise VectorStoreInputError("section_name must be a non-empty string when provided.")
         if query_text is not None and (not isinstance(query_text, str) or not query_text.strip()):
@@ -297,7 +306,14 @@ class VectorStore:
             available = self._collection.count()
             if available == 0:
                 return []
-            where = {"document_id": document_id} if document_id is not None else None
+            if document_id is not None:
+                where = {"document_id": document_id}
+            elif document_ids is not None and len(document_ids) > 1:
+                where = {"document_id": {"$in": list(document_ids)}}
+            elif document_ids is not None:
+                where = {"document_id": document_ids[0]}
+            else:
+                where = None
             self._ensure_index_schema_current(where)
             matched = available
             if where:

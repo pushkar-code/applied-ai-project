@@ -4,6 +4,8 @@ from pydantic import BaseModel, Field
 
 
 class SourceChunk(BaseModel):
+    filename: str
+    document_id: str
     page_number: int
     chunk_id: str
     chunk_index: int

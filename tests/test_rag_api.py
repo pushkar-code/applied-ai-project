@@ -1,6 +1,7 @@
 """Validation and compatibility tests for the /ask API request model."""
 
 import unittest
+import logging
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
@@ -12,6 +13,15 @@ from app.services.document_service import ExtractedDocument, ExtractedPage
 
 
 class AskAPITests(unittest.TestCase):
+    def test_api_configures_info_logging_without_adding_duplicate_handlers(self):
+        root_logger = logging.getLogger()
+        handler_count = len(root_logger.handlers)
+
+        logging.basicConfig(level=logging.INFO)
+
+        self.assertEqual(root_logger.getEffectiveLevel(), logging.INFO)
+        self.assertEqual(len(root_logger.handlers), handler_count)
+
     def test_upload_responses_mark_first_and_duplicate_uploads(self):
         document_id = "b" * 64
         extracted = ExtractedDocument(
@@ -172,6 +182,52 @@ class AskAPITests(unittest.TestCase):
             )
         self.assertEqual(response.status_code, 200)
         rag.assert_called_once_with("What did the paper find?", document_id)
+
+    def test_http_ask_routes_multiple_document_ids_to_rag(self):
+        document_ids = ["a" * 64, "b" * 64]
+        with patch("app.api.answer_document_question", return_value={
+            "answer": "Grounded answer.",
+            "provider": "Gemini",
+            "model": "test-model",
+            "sources": [],
+            "retrieval_metadata": {
+                "candidates_retrieved": 2,
+                "selected_after_reranking": 2,
+            },
+        }) as rag:
+            response = TestClient(app).post(
+                "/ask",
+                json={"question": "Compare the papers.", "document_ids": document_ids},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        rag.assert_called_once_with("Compare the papers.", document_ids=document_ids)
+
+    def test_ask_rejects_empty_document_ids(self):
+        response = TestClient(app).post(
+            "/ask",
+            json={"question": "What are the findings?", "document_ids": []},
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_ask_rejects_invalid_id_in_document_ids(self):
+        response = TestClient(app).post(
+            "/ask",
+            json={"question": "What are the findings?", "document_ids": ["a" * 64, "invalid"]},
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_ask_rejects_both_single_and_multiple_document_ids(self):
+        document_id = "a" * 64
+        response = TestClient(app).post(
+            "/ask",
+            json={
+                "question": "What are the findings?",
+                "document_id": document_id,
+                "document_ids": [document_id, "b" * 64],
+            },
+        )
+        self.assertEqual(response.status_code, 422)
 
 
 if __name__ == "__main__":

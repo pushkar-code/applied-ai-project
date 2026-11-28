@@ -1,8 +1,10 @@
 """HTTP API for the Applied AI Research Assistant."""
 
+import logging
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from typing import Annotated
 from starlette.concurrency import run_in_threadpool
 
@@ -26,8 +28,12 @@ from app.services.rag_service import answer_document_question
 from app.services.vector_store import VectorStore, VectorStoreError
 
 
+logging.basicConfig(level=logging.INFO)
+
+
 NonEmptyQuestion = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 DocumentId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
+DocumentIds = Annotated[list[DocumentId], Field(min_length=1)]
 
 
 class AskRequest(BaseModel):
@@ -35,6 +41,13 @@ class AskRequest(BaseModel):
 
     question: NonEmptyQuestion
     document_id: DocumentId | None = None
+    document_ids: DocumentIds | None = None
+
+    @model_validator(mode="after")
+    def validate_document_selection(self):
+        if self.document_id is not None and self.document_ids is not None:
+            raise ValueError("Provide document_id or document_ids, not both.")
+        return self
 
 
 app = FastAPI(title="Applied AI Research Assistant")
@@ -91,6 +104,11 @@ def delete_document(document_id: DocumentId) -> DocumentDeletionResponse:
 def ask(request: AskRequest) -> dict:
     """Answer generally or use document-filtered RAG when a document ID is supplied."""
     try:
+        if request.document_ids is not None:
+            return answer_document_question(
+                request.question,
+                document_ids=request.document_ids,
+            )
         if request.document_id:
             return answer_document_question(request.question, request.document_id)
         generated = generate_response(request.question)
