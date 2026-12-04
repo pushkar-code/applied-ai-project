@@ -1,10 +1,13 @@
 """HTTP API for the Applied AI Research Assistant."""
 
 import logging
+from uuid import UUID
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, StringConstraints, model_validator
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
 from typing import Annotated
 from starlette.concurrency import run_in_threadpool
 
@@ -13,6 +16,9 @@ from app.schemas.document import (
     DocumentListResponse,
     DocumentUploadResponse,
 )
+from app.routes.conversations import router as conversations_router
+from app.database import get_db
+from app.models import Conversation, MessageRole
 from app.schemas.rag import AskResponse
 from app.services.document_service import (
     DocumentUploadError,
@@ -21,6 +27,7 @@ from app.services.document_service import (
     UploadTooLargeError,
     extract_uploaded_pdf,
 )
+from app.services import conversation_service
 from app.services.llm_service import generate_response
 from app.services.embedding_service import EmbeddingServiceError
 from app.services.indexing_service import index_document_unless_complete
@@ -42,11 +49,18 @@ class AskRequest(BaseModel):
     question: NonEmptyQuestion
     document_id: DocumentId | None = None
     document_ids: DocumentIds | None = None
+    conversation_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_document_selection(self):
         if self.document_id is not None and self.document_ids is not None:
             raise ValueError("Provide document_id or document_ids, not both.")
+        if self.conversation_id is not None and (
+            self.document_id is not None or self.document_ids is not None
+        ):
+            raise ValueError(
+                "Document selection is configured by the conversation when conversation_id is supplied."
+            )
         return self
 
 
@@ -58,6 +72,7 @@ app.add_middleware(
     allow_headers=["Content-Type"],
     allow_credentials=False,
 )
+app.include_router(conversations_router)
 
 
 @app.get("/health")
@@ -101,25 +116,74 @@ def delete_document(document_id: DocumentId) -> DocumentDeletionResponse:
 
 
 @app.post("/ask", response_model=AskResponse)
-def ask(request: AskRequest) -> dict:
+def ask(request: AskRequest, db: Session = Depends(get_db)) -> dict:
     """Answer generally or use document-filtered RAG when a document ID is supplied."""
+    selected_document_ids: list[str] | None = None
+    if request.conversation_id is not None:
+        try:
+            conversation = db.get(Conversation, request.conversation_id)
+            if conversation is None:
+                raise HTTPException(status_code=404, detail="Conversation not found.")
+            selected_document_ids = list(conversation.selected_document_ids)
+            conversation_history = conversation_service.get_recent_messages(
+                db, request.conversation_id
+            )
+            user_message = conversation_service.add_message(
+                db,
+                conversation_id=request.conversation_id,
+                role=MessageRole.USER,
+                content=request.question,
+            )
+            if user_message is None:
+                raise HTTPException(status_code=404, detail="Conversation not found.")
+        except SQLAlchemyError:
+            raise HTTPException(
+                status_code=503,
+                detail="Conversation storage is temporarily unavailable.",
+            ) from None
+
     try:
-        if request.document_ids is not None:
+        if request.conversation_id is not None:
+            if selected_document_ids:
+                if len(selected_document_ids) == 1:
+                    result = answer_document_question(
+                        request.question,
+                        selected_document_ids[0],
+                        conversation_history=conversation_history,
+                    )
+                else:
+                    result = answer_document_question(
+                        request.question,
+                        document_ids=selected_document_ids,
+                        conversation_history=conversation_history,
+                    )
+            else:
+                generated = generate_response(request.question)
+                result = {
+                    **generated,
+                    "sources": [],
+                    "retrieval_metadata": {
+                        "candidates_retrieved": 0,
+                        "selected_after_reranking": 0,
+                    },
+                }
+        elif request.document_ids is not None:
             return answer_document_question(
                 request.question,
                 document_ids=request.document_ids,
             )
-        if request.document_id:
+        elif request.document_id:
             return answer_document_question(request.question, request.document_id)
-        generated = generate_response(request.question)
-        return {
-            **generated,
-            "sources": [],
-            "retrieval_metadata": {
-                "candidates_retrieved": 0,
-                "selected_after_reranking": 0,
-            },
-        }
+        else:
+            generated = generate_response(request.question)
+            return {
+                **generated,
+                "sources": [],
+                "retrieval_metadata": {
+                    "candidates_retrieved": 0,
+                    "selected_after_reranking": 0,
+                },
+            }
     except RuntimeError:
         raise HTTPException(
             status_code=502,
@@ -130,6 +194,25 @@ def ask(request: AskRequest) -> dict:
             status_code=503,
             detail="Document retrieval is temporarily unavailable.",
         ) from None
+
+    try:
+        assistant_message = conversation_service.add_message(
+            db,
+            conversation_id=request.conversation_id,
+            role=MessageRole.ASSISTANT,
+            content=result["answer"],
+            provider=result.get("provider"),
+            model=result.get("model"),
+            sources=result.get("sources", []),
+        )
+        if assistant_message is None:
+            raise HTTPException(status_code=404, detail="Conversation not found.")
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Conversation storage is temporarily unavailable.",
+        ) from None
+    return result
 
 
 @app.post("/documents/upload", response_model=DocumentUploadResponse)

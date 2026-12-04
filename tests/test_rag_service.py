@@ -66,6 +66,131 @@ class RAGServiceTests(unittest.TestCase):
         self.embedder = FakeEmbedder()
         self.store = FakeStore([result()])
 
+    def _capture_prompt(self, *, conversation_history=None):
+        captured = {}
+        store = FakeStore([
+            result(
+                text="Previous studies used Inception-V3 and ResNet-50 for classification.",
+                section_name="Literature Review",
+            )
+        ])
+
+        def generate(prompt):
+            captured["prompt"] = prompt
+            return {"answer": "The excerpt discusses previous studies [Page 7]."}
+
+        answer_document_question(
+            "How are CNN methods used here?",
+            DOCUMENT_ID,
+            conversation_history=conversation_history,
+            embedding_service=self.embedder,
+            vector_store=store,
+            response_generator=generate,
+        )
+        return captured["prompt"]
+
+    def test_literature_review_methods_are_marked_as_prior_work(self):
+        prompt = self._capture_prompt()
+
+        self.assertIn("section='Literature Review'", prompt)
+        self.assertIn("Previous studies used Inception-V3 and ResNet-50", prompt)
+        self.assertIn(
+            "When retrieved evidence comes only from the Literature Review, identify the described approaches as methods reported in previous studies",
+            prompt,
+        )
+        self.assertIn("do not present them as methods used by the current paper's authors", prompt)
+
+    def test_prompt_separates_current_methodology_from_previous_studies(self):
+        prompt = self._capture_prompt()
+
+        self.assertIn(
+            "Distinguish the current paper's own proposed methodology, implemented methods, experiments, and results",
+            prompt,
+        )
+        self.assertIn("from approaches described in its Literature Review", prompt)
+        self.assertIn(
+            "unless the excerpts explicitly establish that the current authors adopted or implemented them in this paper",
+            prompt,
+        )
+
+    def test_prompt_requires_uncertainty_when_implementation_is_not_established(self):
+        prompt = self._capture_prompt()
+
+        self.assertIn(
+            "the available excerpts are insufficient to confirm it", prompt
+        )
+        self.assertIn(
+            "Do not infer implementation from background discussion, citations, or a method's appearance in the Literature Review",
+            prompt,
+        )
+
+    def test_methodology_guidance_preserves_conversation_history_rules(self):
+        prompt = self._capture_prompt(
+            conversation_history=[
+                {"role": "user", "content": "Summarize the study."},
+                {"role": "assistant", "content": "It evaluates a classifier."},
+            ]
+        )
+
+        self.assertIn("Conversation history (oldest to newest; context only, not evidence)", prompt)
+        self.assertIn(
+            "Use these messages only to understand follow-up wording and references in the current question",
+            prompt,
+        )
+        self.assertIn("Do not use conversation history as factual evidence", prompt)
+
+    def test_follow_up_prioritizes_the_previously_discussed_paper(self):
+        prompt = self._capture_prompt(
+            conversation_history=[
+                {"role": "user", "content": "Let's discuss Paper A."},
+                {"role": "assistant", "content": "Paper A is the study in paper.pdf."},
+            ]
+        )
+
+        self.assertIn(
+            "use conversation history only to identify which paper or document is being discussed",
+            prompt,
+        )
+        self.assertIn(
+            "prioritize retrieved excerpts from that document", prompt
+        )
+
+    def test_prompt_prevents_mixing_papers_and_supports_explicit_comparison(self):
+        prompt = self._capture_prompt()
+
+        self.assertIn("Do not silently combine claims from different papers", prompt)
+        self.assertIn(
+            "If multiple retrieved documents are plausible referents for an ambiguous follow-up, ask the user which paper they mean",
+            prompt,
+        )
+        self.assertIn(
+            "If the user explicitly requests a cross-paper comparison, use evidence from all relevant documents",
+            prompt,
+        )
+        self.assertIn("clearly identify each paper's claims and citations", prompt)
+
+    def test_prompt_separates_explicit_evidence_from_inference_and_gaps(self):
+        prompt = self._capture_prompt()
+
+        self.assertIn(
+            "Separate the answer into what the retrieved excerpts explicitly state, any reasonable interpretation, and what they do not establish",
+            prompt,
+        )
+        self.assertIn(
+            "never phrase an inference as a documented fact", prompt
+        )
+
+    def test_prompt_requires_unspecified_integration_details_when_not_in_evidence(self):
+        prompt = self._capture_prompt()
+
+        self.assertIn(
+            "Do not invent connections between models or components, data flow, architecture integration, or experimental procedures",
+            prompt,
+        )
+        self.assertIn(
+            "explicitly state that the integration details are unspecified", prompt
+        )
+
     def test_successful_grounded_answer_generation(self):
         captured = {}
 
@@ -92,6 +217,95 @@ class RAGServiceTests(unittest.TestCase):
             response["retrieval_metadata"],
             {"candidates_retrieved": 3, "selected_after_reranking": 1},
         )
+
+    def test_follow_up_history_is_prompt_context_separate_from_pdf_evidence(self):
+        history = [
+            {"role": "user", "content": "Summarize the study."},
+            {"role": "assistant", "content": "The study evaluates a model."},
+        ]
+        captured = {}
+
+        def generate(prompt):
+            captured["prompt"] = prompt
+            return {"answer": "The excerpt reports these limits [Page 7]."}
+
+        response = answer_document_question(
+            "What are its limitations?",
+            DOCUMENT_ID,
+            conversation_history=history,
+            embedding_service=self.embedder,
+            vector_store=self.store,
+            response_generator=generate,
+        )
+
+        prompt = captured["prompt"]
+        self.assertIn("What are its limitations?", prompt)
+        self.assertIn("Conversation history (oldest to newest; context only, not evidence)", prompt)
+        self.assertIn("Use these messages only to understand follow-up wording and references", prompt)
+        self.assertIn("[user] Summarize the study.\n[assistant] The study evaluates a model.", prompt)
+        self.assertIn("Retrieved excerpts:\n[SOURCE chunk=4 page=7 section='Results']", prompt)
+        self.assertIn("The proposed model achieved 99.85% accuracy", prompt)
+        self.assertEqual(response["answer"], "The excerpt reports these limits [Page 7].")
+
+    def test_history_is_rendered_in_the_order_received(self):
+        captured = {}
+
+        def generate(prompt):
+            captured["prompt"] = prompt
+            return {"answer": "Supported answer [Page 7]."}
+
+        answer_document_question(
+            "Follow up",
+            DOCUMENT_ID,
+            conversation_history=[
+                {"role": "user", "content": "First message."},
+                {"role": "assistant", "content": "Second message."},
+                {"role": "user", "content": "Third message."},
+            ],
+            embedding_service=self.embedder,
+            vector_store=self.store,
+            response_generator=generate,
+        )
+
+        prompt = captured["prompt"]
+        self.assertLess(prompt.index("First message."), prompt.index("Second message."))
+        self.assertLess(prompt.index("Second message."), prompt.index("Third message."))
+        self.assertLess(prompt.index("Third message."), prompt.index("Retrieved excerpts:"))
+
+    def test_no_history_preserves_prompt_without_history_section(self):
+        captured = {}
+
+        def generate(prompt):
+            captured["prompt"] = prompt
+            return {"answer": "Supported answer [Page 7]."}
+
+        answer_document_question(
+            "What was found?",
+            DOCUMENT_ID,
+            embedding_service=self.embedder,
+            vector_store=self.store,
+            response_generator=generate,
+        )
+
+        prompt = captured["prompt"]
+        self.assertNotIn("Conversation history", prompt)
+        self.assertIn("Question:\nWhat was found?\n\nRetrieved excerpts:", prompt)
+
+    def test_history_does_not_bypass_page_citation_validation(self):
+        response = answer_document_question(
+            "What are its limitations?",
+            DOCUMENT_ID,
+            conversation_history=[
+                {"role": "assistant", "content": "The paper studies a model."}
+            ],
+            embedding_service=self.embedder,
+            vector_store=self.store,
+            response_generator=lambda prompt: {
+                "answer": "The paper reports a limitation [Page 99]."
+            },
+        )
+
+        self.assertEqual(response["answer"], UNVERIFIED_ANSWER)
 
     def test_rag_stages_log_elapsed_time_and_safe_outcomes(self):
         with self.assertLogs("app.services.rag_service", level="INFO") as captured:

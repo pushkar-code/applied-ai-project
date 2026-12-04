@@ -2,17 +2,56 @@
 
 import unittest
 import logging
+from datetime import datetime, timedelta, timezone
+from uuid import UUID, uuid4
 from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy import create_engine, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import StaticPool
 
 from app.api import AskRequest, app, ask
+from app.database import Base, get_db
+from app.models import Conversation, Message, MessageRole
+from app.services import conversation_service
 from app.services.vector_store import VectorStoreError
 from app.services.document_service import ExtractedDocument, ExtractedPage
 
 
 class AskAPITests(unittest.TestCase):
+    def setUp(self):
+        self.engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(self.engine)
+
+        def override_get_db():
+            with Session(self.engine) as session:
+                yield session
+
+        app.dependency_overrides[get_db] = override_get_db
+        self.client = TestClient(app)
+
+    def tearDown(self):
+        app.dependency_overrides.pop(get_db, None)
+        Base.metadata.drop_all(self.engine)
+        self.engine.dispose()
+
+    def _create_conversation(self, selected_document_ids=None):
+        conversation = Conversation(
+            title="Ask test",
+            selected_document_ids=selected_document_ids or [],
+        )
+        with Session(self.engine) as session:
+            session.add(conversation)
+            session.commit()
+            return str(conversation.id)
+
     def test_api_configures_info_logging_without_adding_duplicate_handlers(self):
         root_logger = logging.getLogger()
         handler_count = len(root_logger.handlers)
@@ -228,6 +267,288 @@ class AskAPITests(unittest.TestCase):
             },
         )
         self.assertEqual(response.status_code, 422)
+
+    def test_conversation_ask_persists_user_and_assistant_messages(self):
+        document_id = "c" * 64
+        conversation_id = self._create_conversation([document_id])
+        original_updated_at = datetime(2020, 1, 1, tzinfo=timezone.utc)
+        with Session(self.engine) as session:
+            conversation = session.get(Conversation, UUID(conversation_id))
+            conversation.updated_at = original_updated_at
+            session.commit()
+        sources = [{
+            "filename": "paper.pdf",
+            "document_id": document_id,
+            "page_number": 4,
+            "chunk_id": f"{document_id}:2",
+            "chunk_index": 2,
+            "section_name": "Results",
+            "excerpt": "Reported finding.",
+        }]
+        generated = {
+            "answer": "Finding [Page 4].",
+            "provider": "Groq",
+            "model": "test-model",
+            "sources": sources,
+            "retrieval_metadata": {
+                "candidates_retrieved": 2,
+                "selected_after_reranking": 1,
+            },
+        }
+        history_messages = [
+            {"role": MessageRole.USER, "content": "Earlier question."},
+            {"role": MessageRole.ASSISTANT, "content": "Earlier answer."},
+        ]
+
+        def generate_after_user_persisted(*args, **kwargs):
+            with Session(self.engine) as session:
+                persisted = session.scalars(
+                    select(Message)
+                    .where(Message.conversation_id == UUID(conversation_id))
+                    .order_by(Message.created_at, Message.id)
+                ).all()
+            self.assertEqual(len(persisted), 1)
+            self.assertEqual(persisted[0].role, MessageRole.USER)
+            self.assertEqual(persisted[0].content, "What are its findings?")
+            return generated
+
+        with (
+            patch(
+                "app.api.answer_document_question",
+                side_effect=generate_after_user_persisted,
+            ) as rag,
+            patch(
+                "app.api.conversation_service.get_recent_messages",
+                return_value=history_messages,
+            ) as history,
+        ):
+            response = self.client.post(
+                "/ask",
+                json={"question": "What are its findings?", "conversation_id": conversation_id},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), generated)
+        rag.assert_called_once_with(
+            "What are its findings?",
+            document_id,
+            conversation_history=history_messages,
+        )
+        history.assert_called_once()
+        with Session(self.engine) as session:
+            messages = session.scalars(
+                select(Message)
+                .where(Message.conversation_id == UUID(conversation_id))
+                .order_by(Message.created_at, Message.id)
+            ).all()
+        self.assertEqual(
+            [message.role for message in messages],
+            [MessageRole.USER, MessageRole.ASSISTANT],
+        )
+        self.assertEqual(messages[0].content, "What are its findings?")
+        self.assertEqual(messages[1].content, "Finding [Page 4].")
+        self.assertEqual(messages[1].provider, "Groq")
+        self.assertEqual(messages[1].model, "test-model")
+        self.assertEqual(messages[1].sources, sources)
+        with Session(self.engine) as session:
+            conversation = session.get(Conversation, UUID(conversation_id))
+        self.assertGreater(
+            conversation.updated_at.replace(tzinfo=timezone.utc), original_updated_at
+        )
+
+    def test_follow_up_passes_latest_six_messages_in_chronological_order_once(self):
+        document_id = "e" * 64
+        conversation_id = self._create_conversation([document_id])
+        start = datetime(2025, 1, 1, tzinfo=timezone.utc)
+        with Session(self.engine) as session:
+            session.add_all([
+                Message(
+                    conversation_id=UUID(conversation_id),
+                    role=MessageRole.USER if index % 2 == 0 else MessageRole.ASSISTANT,
+                    content=f"history-{index}",
+                    created_at=start + timedelta(seconds=index),
+                )
+                for index in range(8)
+            ])
+            session.commit()
+
+        generated = {
+            "answer": "Follow-up answer [Page 1].",
+            "provider": "Groq",
+            "model": "test-model",
+            "sources": [],
+            "retrieval_metadata": {
+                "candidates_retrieved": 1,
+                "selected_after_reranking": 1,
+            },
+        }
+        with (
+            patch("app.api.answer_document_question", return_value=generated) as rag,
+            patch(
+                "app.api.conversation_service.get_recent_messages",
+                wraps=conversation_service.get_recent_messages,
+            ) as get_history,
+        ):
+            response = self.client.post(
+                "/ask",
+                json={"question": "What are its limits?", "conversation_id": conversation_id},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        history = rag.call_args.kwargs["conversation_history"]
+        self.assertEqual(len(history), 6)
+        self.assertEqual(
+            [message["content"] for message in history],
+            [f"history-{index}" for index in range(2, 8)],
+        )
+        self.assertEqual(
+            [message["created_at"] for message in history],
+            sorted(message["created_at"] for message in history),
+        )
+        get_history.assert_called_once()
+        self.assertEqual(get_history.call_args.args[1], UUID(conversation_id))
+
+    def test_conversation_without_documents_uses_general_generation(self):
+        conversation_id = self._create_conversation()
+        with (
+            patch("app.api.generate_response", return_value={
+                "answer": "General response.", "provider": "Gemini", "model": "gemini-test"
+            }) as generate,
+            patch("app.api.answer_document_question") as rag,
+        ):
+            response = self.client.post(
+                "/ask",
+                json={"question": "Explain the topic.", "conversation_id": conversation_id},
+            )
+        self.assertEqual(response.status_code, 200)
+        generate.assert_called_once_with("Explain the topic.")
+        rag.assert_not_called()
+
+    def test_unknown_conversation_returns_404(self):
+        missing_id = str(uuid4())
+        response = self.client.post(
+            "/ask",
+            json={"question": "Question", "conversation_id": missing_id},
+        )
+        self.assertEqual(response.status_code, 404)
+        with Session(self.engine) as session:
+            self.assertEqual(session.scalars(select(Message)).all(), [])
+
+    def test_conversation_request_rejects_request_document_selection(self):
+        conversation_id = self._create_conversation()
+        response = self.client.post(
+            "/ask",
+            json={
+                "question": "Question",
+                "conversation_id": conversation_id,
+                "document_id": "a" * 64,
+            },
+        )
+        self.assertEqual(response.status_code, 422)
+
+    def test_generation_failure_keeps_only_user_message(self):
+        conversation_id = self._create_conversation()
+        with patch("app.api.generate_response", side_effect=RuntimeError("provider failed")):
+            response = self.client.post(
+                "/ask",
+                json={"question": "Question", "conversation_id": conversation_id},
+            )
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(
+            response.json()["detail"],
+            "The language model service could not complete the request.",
+        )
+        with Session(self.engine) as session:
+            messages = session.scalars(select(Message)).all()
+        self.assertEqual(len(messages), 1)
+        self.assertEqual(messages[0].role, MessageRole.USER)
+
+    def test_request_without_conversation_keeps_legacy_response_and_skips_persistence(self):
+        generated = {
+            "answer": "General answer.",
+            "provider": "Gemini",
+            "model": "gemini-test",
+        }
+        with (
+            patch("app.api.generate_response", return_value=generated) as generate,
+            patch("app.api.conversation_service.get_recent_messages") as get_history,
+            patch("app.api.conversation_service.add_message") as add_message,
+        ):
+            response = self.client.post("/ask", json={"question": "What is AI?"})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            **generated,
+            "sources": [],
+            "retrieval_metadata": {
+                "candidates_retrieved": 0,
+                "selected_after_reranking": 0,
+            },
+        })
+        generate.assert_called_once_with("What is AI?")
+        get_history.assert_not_called()
+        add_message.assert_not_called()
+
+    def test_insufficient_context_answer_is_persisted(self):
+        document_id = "d" * 64
+        conversation_id = self._create_conversation([document_id])
+        generated = {
+            "answer": "## Insufficient information\n\nNo evidence.",
+            "provider": None,
+            "model": None,
+            "sources": [],
+            "retrieval_metadata": {
+                "candidates_retrieved": 0,
+                "selected_after_reranking": 0,
+            },
+        }
+        with patch("app.api.answer_document_question", return_value=generated):
+            response = self.client.post(
+                "/ask",
+                json={"question": "Question", "conversation_id": conversation_id},
+            )
+        self.assertEqual(response.status_code, 200)
+        with Session(self.engine) as session:
+            messages = session.scalars(
+                select(Message).order_by(Message.created_at, Message.id)
+            ).all()
+        self.assertEqual(
+            [message.role for message in messages],
+            [MessageRole.USER, MessageRole.ASSISTANT],
+        )
+        self.assertIsNone(messages[1].provider)
+        self.assertIsNone(messages[1].model)
+        self.assertEqual(messages[1].sources, [])
+
+    def test_database_write_failure_returns_503(self):
+        class FailingSession(Session):
+            rollback_called = False
+
+            def commit(self):
+                raise SQLAlchemyError("simulated database failure")
+
+            def rollback(self):
+                self.rollback_called = True
+                super().rollback()
+
+        conversation_id = self._create_conversation()
+        failing_session = None
+
+        def override_failing_db():
+            nonlocal failing_session
+            failing_session = FailingSession(bind=self.engine)
+            try:
+                yield failing_session
+            finally:
+                failing_session.close()
+
+        app.dependency_overrides[get_db] = override_failing_db
+        response = self.client.post(
+            "/ask",
+            json={"question": "Question", "conversation_id": conversation_id},
+        )
+        self.assertEqual(response.status_code, 503)
+        self.assertTrue(failing_session.rollback_called)
 
 
 if __name__ == "__main__":

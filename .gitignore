@@ -5,3 +5,4 @@ providers
 __pycache__
 schemas/__pycache__
 .vscode
+.env.example
